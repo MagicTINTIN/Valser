@@ -71,6 +71,7 @@ async fn run(tx: Sender<Cmd>, state_rx: Receiver<MediaState>) {
                     .build();
                 let _ = player.set_metadata(metadata).await;
             }
+            player.set_position(Time::from_micros((s.position * 1e6) as i64));
             if s.state == PlaybackState::Playing {
                 // Also counts as activity for playerctld
                 let _ = player.seeked(Time::from_secs(s.position as i64)).await;

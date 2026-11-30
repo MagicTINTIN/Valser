@@ -1,5 +1,5 @@
 use rodio::cpal::StreamError;
-use rodio::source::Source;
+use rodio::source::{EmptyCallback, Source};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use serde::Serialize;
 use std::fs::File;
@@ -44,13 +44,22 @@ impl Audio {
     }
 
     /// Starts playing the file and returns its duration if known.
-    pub fn play(&mut self, path: &Path) -> Option<Duration> {
+    /// `on_end` is called from the audio thread once the file has finished playing.
+    pub fn play(&mut self, path: &Path, on_end: impl Fn() + Send + 'static) -> Option<Duration> {
         self.player.stop();
+        // Also appended when the file fails to open, so playback moves on
+        let duration = self.append(path);
+        self.player.append(EmptyCallback::new(Box::new(on_end)));
+        self.player.play();
+        duration
+    }
+
+    fn append(&mut self, path: &Path) -> Option<Duration> {
         let is_opus = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("opus"));
 
-        let duration = if is_opus {
+        if is_opus {
             let source = OpusSource::new(path)
                 .map_err(|e| eprintln!("Failed to decode opus file: {e}"))
                 .ok()?;
@@ -62,9 +71,7 @@ impl Audio {
             let duration = decoder.total_duration();
             self.player.append(Equalizer::new(decoder, self.eq.clone()));
             duration
-        };
-        self.player.play();
-        duration
+        }
     }
 
     pub fn toggle_pause(&mut self) {
@@ -89,10 +96,6 @@ impl Audio {
 
     pub fn is_paused(&self) -> bool {
         self.player.is_paused()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.player.empty()
     }
 
     pub fn position(&self) -> Duration {

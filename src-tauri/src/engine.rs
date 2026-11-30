@@ -9,7 +9,9 @@ use valser_core::equalizer::{BANDS, EqConfig, EqSettings};
 use valser_core::playlist::{FilterScope, Playlist, Track, collect_audio_files};
 use valser_core::store::{AppState, Settings, Store, TrackRecord};
 
-const TICK: Duration = Duration::from_millis(250);
+const TICK: Duration = Duration::from_secs(1);
+/// The output is closed after being paused this long, so the audio device can sleep.
+const RELEASE_AFTER: Duration = Duration::from_secs(30);
 const SAVE_POSITION_EVERY: Duration = Duration::from_secs(5);
 const LOAD_CHUNK: usize = 100;
 
@@ -61,6 +63,8 @@ pub enum Cmd {
     Loaded(Vec<TrackRecord>),
     #[serde(skip)]
     DeviceLost(u64),
+    #[serde(skip)]
+    Ended(u64),
 }
 
 /// Playback info shared with the system media controls.
@@ -124,6 +128,8 @@ struct Engine {
     audio: Option<Audio>,
     /// Bumped on each output reopen, so errors from an old output are ignored.
     output: u64,
+    /// Bumped on each play, so end events from an old track are ignored.
+    track: u64,
     playlist: Playlist,
     state: PlaybackState,
     duration: Option<Duration>,
@@ -132,6 +138,8 @@ struct Engine {
     loaded: usize,
     resume: Option<(u64, f64)>,
     last_save: Instant,
+    next_tick: Instant,
+    paused_since: Instant,
     #[cfg(target_os = "linux")]
     mpris: smol::channel::Sender<MediaState>,
 }
@@ -153,6 +161,7 @@ pub fn spawn(app: AppHandle, store: Store) -> Sender<Cmd> {
             eq: Arc::default(),
             audio: None,
             output: 0,
+            track: 0,
             playlist: Playlist::default(),
             state: PlaybackState::Stopped,
             duration: None,
@@ -161,14 +170,19 @@ pub fn spawn(app: AppHandle, store: Store) -> Sender<Cmd> {
             loaded: 0,
             resume: None,
             last_save: Instant::now(),
+            next_tick: Instant::now(),
+            paused_since: Instant::now(),
             #[cfg(target_os = "linux")]
             mpris,
         };
         engine.eq.set(&engine.settings.equalizer);
-        engine.open_output();
         engine.restore();
         loop {
-            match rx.recv_timeout(TICK) {
+            let cmd = match engine.wake_at() {
+                Some(deadline) => rx.recv_deadline(deadline),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match cmd {
                 Ok(cmd) => engine.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => engine.tick(),
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -188,6 +202,7 @@ impl Engine {
                     config: self.settings.equalizer,
                 };
                 let _ = self.app.emit("equalizer", &view);
+                self.emit_media();
             }
             Cmd::Play { index } => self.play(index),
             Cmd::Toggle => self.toggle(),
@@ -206,13 +221,7 @@ impl Engine {
                 .into_iter()
                 .for_each(|i| self.play(i)),
             Cmd::Seek { secs } => self.seek(secs),
-            Cmd::SeekBy { secs } => {
-                let position = self
-                    .audio
-                    .as_ref()
-                    .map_or(0.0, |a| a.position().as_secs_f64());
-                self.seek(position + secs);
-            }
+            Cmd::SeekBy { secs } => self.seek(self.position() + secs),
             Cmd::Volume { value } => {
                 self.volume = value;
                 if let Some(audio) = &mut self.audio {
@@ -284,23 +293,44 @@ impl Engine {
             Cmd::Loaded(records) => self.insert(records),
             Cmd::DeviceLost(output) if output == self.output => self.reopen_output(),
             Cmd::DeviceLost(_) => {}
+            Cmd::Ended(track) if track == self.track => match self.playlist.next_track() {
+                Some(next) => self.play(next),
+                None => self.stop(),
+            },
+            Cmd::Ended(_) => {}
         }
         self.emit_status();
     }
 
+    /// When the thread has something to do without a command, `None` sleeps until the next one.
+    fn wake_at(&self) -> Option<Instant> {
+        match self.state {
+            PlaybackState::Playing => Some(self.next_tick),
+            PlaybackState::Paused if self.audio.is_some() => Some(self.paused_since + RELEASE_AFTER),
+            _ => None,
+        }
+    }
+
     fn tick(&mut self) {
-        if self.state != PlaybackState::Playing {
-            return;
-        }
-        if self.audio.as_ref().is_some_and(|a| a.is_empty()) {
-            match self.playlist.next_track() {
-                Some(next) => self.play(next),
-                None => self.stop(),
+        match self.state {
+            PlaybackState::Playing => {
+                self.next_tick = Instant::now() + TICK;
+                if self.last_save.elapsed() >= SAVE_POSITION_EVERY {
+                    self.save_position();
+                }
+                self.emit_status();
             }
-        } else if self.last_save.elapsed() >= SAVE_POSITION_EVERY {
-            self.save_position();
+            PlaybackState::Paused => self.release(),
+            PlaybackState::Stopped => {}
         }
-        self.emit_status();
+    }
+
+    /// Closes the output, playing again reopens it at the same position.
+    fn release(&mut self) {
+        if let (Some(track), Some(audio)) = (self.current_track(), &self.audio) {
+            self.resume = Some((track.id, audio.position().as_secs_f64()));
+        }
+        self.audio = None;
     }
 
     fn open_output(&mut self) {
@@ -318,19 +348,11 @@ impl Engine {
 
     /// Opens the new default output and continues the current track where it was.
     fn reopen_output(&mut self) {
-        let position = self.audio.as_ref().map(|a| a.position().as_secs_f64());
-        let was = self.state;
-        self.open_output();
-        let (Some(index), Some(position)) = (self.playlist.current, position) else {
-            return;
-        };
-        if was == PlaybackState::Stopped {
-            return;
-        }
-        self.resume = Some((self.playlist.tracks[index].id, position));
-        self.play(index);
-        if was == PlaybackState::Paused {
-            self.toggle();
+        self.release();
+        if self.state == PlaybackState::Playing
+            && let Some(index) = self.playlist.current
+        {
+            self.play(index);
         }
     }
 
@@ -343,42 +365,69 @@ impl Engine {
         };
         let Some(audio) = &mut self.audio else { return };
         self.playlist.current = Some(index);
-        self.duration = audio.play(&track.path);
+        self.track += 1;
+        let (tx, id) = (self.tx.clone(), self.track);
+        self.duration = audio.play(&track.path, move || {
+            let _ = tx.send(Cmd::Ended(id));
+        });
         if let Some((id, secs)) = self.resume.take()
             && id == track.id
         {
             audio.seek(Duration::from_secs_f64(secs));
         }
         self.state = PlaybackState::Playing;
+        self.next_tick = Instant::now() + TICK;
         self.save_state();
+        self.emit_media();
     }
 
     fn toggle(&mut self) {
-        if self.state == PlaybackState::Stopped {
-            if let Some(index) = self.playlist.current.or_else(|| self.playlist.next_track()) {
-                self.play(index);
+        match (self.state, &mut self.audio) {
+            (PlaybackState::Playing, Some(audio)) => {
+                audio.toggle_pause();
+                self.state = PlaybackState::Paused;
+                self.paused_since = Instant::now();
+                self.save_position();
             }
-        } else if let Some(audio) = &mut self.audio {
-            audio.toggle_pause();
-            self.state = if audio.is_paused() {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Playing
-            };
+            (PlaybackState::Paused, Some(audio)) => {
+                audio.toggle_pause();
+                self.state = PlaybackState::Playing;
+                self.next_tick = Instant::now() + TICK;
+            }
+            // Stopped, or paused with the output released
+            _ => {
+                if let Some(index) = self.playlist.current.or_else(|| self.playlist.next_track()) {
+                    self.play(index);
+                }
+            }
         }
+        self.emit_media();
     }
 
     fn stop(&mut self) {
-        if let Some(audio) = &mut self.audio {
-            audio.stop();
-        }
+        self.audio = None;
+        self.resume = None;
         self.state = PlaybackState::Stopped;
         self.duration = None;
+        self.emit_media();
     }
 
     fn seek(&mut self, secs: f64) {
+        let secs = secs.max(0.0);
         if let Some(audio) = &mut self.audio {
-            audio.seek(Duration::from_secs_f64(secs.max(0.0)));
+            audio.seek(Duration::from_secs_f64(secs));
+        } else if let (PlaybackState::Paused, Some(track)) = (self.state, self.current_track()) {
+            self.resume = Some((track.id, secs));
+        }
+        self.emit_media();
+    }
+
+    fn position(&self) -> f64 {
+        match (self.state, &self.audio, self.resume) {
+            (PlaybackState::Stopped, ..) => 0.0,
+            (_, Some(audio), _) => audio.position().as_secs_f64(),
+            (_, None, Some((_, secs))) => secs,
+            (_, None, None) => 0.0,
         }
     }
 
@@ -473,10 +522,8 @@ impl Engine {
 
     fn save_position(&mut self) {
         self.last_save = Instant::now();
-        if let (Some(track), Some(audio)) = (self.current_track(), &self.audio) {
-            let _ = self
-                .store
-                .save_position(track.id, audio.position().as_secs_f64());
+        if let Some(track) = self.current_track() {
+            let _ = self.store.save_position(track.id, self.position());
         }
     }
 
@@ -525,17 +572,10 @@ impl Engine {
     }
 
     fn emit_status(&self) {
-        let position = match self.state {
-            PlaybackState::Stopped => 0.0,
-            _ => self
-                .audio
-                .as_ref()
-                .map_or(0.0, |a| a.position().as_secs_f64()),
-        };
         let track = self.current_track();
         let status = Status {
             state: self.state,
-            position,
+            position: self.position(),
             duration: self.duration.map(|d| d.as_secs_f64()),
             volume: self.volume,
             current: self.playlist.current,
@@ -549,14 +589,22 @@ impl Engine {
             queued: self.queued,
         };
         let _ = self.app.emit("status", &status);
+    }
 
+    /// Only sent on changes, the system media controls advance the position by themselves.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(unused))]
+    fn emit_media(&self) {
+        let track = self.current_track();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let media = MediaState {
             state: self.state,
-            title: status.title.unwrap_or_default().to_string(),
+            title: track
+                .map(|t| t.title.as_deref().unwrap_or(t.display_name()))
+                .unwrap_or_default()
+                .to_string(),
             artist: track.and_then(|t| t.artist.clone()).unwrap_or_default(),
-            length: status.duration.unwrap_or(0.0),
-            position,
+            length: self.duration.map_or(0.0, |d| d.as_secs_f64()),
+            position: self.position(),
         };
         #[cfg(target_os = "android")]
         crate::android::update(&media);
