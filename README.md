@@ -52,7 +52,10 @@ keytool -genkey -v \
   -keysize 2048 \
   -validity 30000
 
-ANDROID_KEYSTORE=~/.android/valser-release.keystore ANDROID_KEYSTORE_PASSWORD=secret ./build.sh android
+# ANDROID_KEYSTORE=~/.android/valser-release.keystore ANDROID_KEYSTORE_PASSWORD=secret ./build.sh android
+read -rs ANDROID_KEYSTORE_PASSWORD && export ANDROID_KEYSTORE_PASSWORD
+ANDROID_KEYSTORE=~/.android/valser-release.keystore ./build.sh android
+unset ANDROID_KEYSTORE_PASSWORD
 ```
 
 ### Install and debug
